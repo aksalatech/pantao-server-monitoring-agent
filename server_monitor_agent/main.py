@@ -233,7 +233,7 @@ def _finish_update(
     client: AgentClient,
     result,
     *,
-    job_id: int | None,
+    job_id: str | None,
     restart_on_change: bool,
 ) -> None:
     status = "completed" if result.updated else "up_to_date"
@@ -262,7 +262,7 @@ def _run_update_flow(
     client: AgentClient,
     remote_payload: dict,
     *,
-    job_id: int | None = None,
+    job_id: str | None = None,
 ) -> None:
     branch = str(remote_payload.get("agent_repo_branch") or DEFAULT_BRANCH).strip() or DEFAULT_BRANCH
 
@@ -290,8 +290,10 @@ def _process_update_jobs(client: AgentClient, remote_payload: dict) -> bool:
     if not isinstance(job, dict):
         return False
 
-    job_id = int(job.get("id") or 0)
-    if not job_id:
+    # Server mengirim id sebagai UUID string; int() melempar ValueError
+    raw_id = job.get("id")
+    job_id = "" if raw_id is None else str(raw_id).strip()
+    if not job_id or job_id == "0":
         return False
 
     try:
@@ -330,8 +332,10 @@ def _process_restart_jobs(client: AgentClient, remote_payload: dict) -> None:
     if not isinstance(job, dict):
         return
 
-    job_id = int(job.get("id") or 0)
-    if not job_id:
+    # Server mengirim id sebagai UUID string; int() melempar ValueError
+    raw_id = job.get("id")
+    job_id = "" if raw_id is None else str(raw_id).strip()
+    if not job_id or job_id == "0":
         return
 
     unit = str(job.get("unit") or "").strip()

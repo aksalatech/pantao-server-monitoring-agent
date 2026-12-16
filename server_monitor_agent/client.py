@@ -67,7 +67,7 @@ class AgentClient:
 
     def report_update_job(
         self,
-        job_id: int,
+        job_id: str,
         status: str,
         message: str = "",
         old_commit: str = "",
@@ -109,7 +109,7 @@ class AgentClient:
 
     def report_restart_job(
         self,
-        job_id: int,
+        job_id: str,
         status: str,
         message: str = "",
     ) -> dict[str, Any]:

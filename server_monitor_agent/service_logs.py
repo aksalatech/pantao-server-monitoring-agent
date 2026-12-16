@@ -12,8 +12,10 @@ from .config import CONFIG_DIR
 from .pm2_cli import pm2_jlist
 
 LOG_OFFSETS_FILE = CONFIG_DIR / "log-offsets.json"
-MAX_LINES_PER_HEARTBEAT = 40
+MAX_LINES_PER_HEARTBEAT = 80
 MAX_LINE_LENGTH = 2000
+MAX_ACCESS_LOG_FILES = 40
+MAX_JOURNAL_LINES = 8
 
 LARAVEL_LOG_GLOBS = [
     "/var/www/html/*/storage/logs/laravel*.log",
@@ -22,22 +24,58 @@ LARAVEL_LOG_GLOBS = [
     "/srv/*/storage/logs/laravel*.log",
 ]
 
-NGINX_LOG_FILES = [
+NGINX_ACCESS_GLOBS = [
+    "/var/log/nginx/*access*.log",
+    "/var/log/nginx/access.log",
+    "/var/log/nginx/access-*.log",
+]
+
+NGINX_ERROR_FILES = [
     "/var/log/nginx/error.log",
+]
+
+# Kept for backwards-compatible imports (traffic.py / older callers).
+NGINX_LOG_FILES = [
+    *NGINX_ERROR_FILES,
     "/var/log/nginx/access.log",
 ]
 
-APACHE_LOG_FILES = [
-    "/var/log/apache2/error.log",
+APACHE_ACCESS_GLOBS = [
+    "/var/log/apache2/*access*.log",
     "/var/log/apache2/access.log",
-    "/var/log/httpd/error_log",
+    "/var/log/apache2/access-*.log",
+    "/var/log/httpd/*access*",
     "/var/log/httpd/access_log",
+    "/var/log/httpd/access-*.log",
+]
+
+APACHE_ERROR_FILES = [
+    "/var/log/apache2/error.log",
+    "/var/log/httpd/error_log",
+]
+
+APACHE_LOG_FILES = [
+    *APACHE_ERROR_FILES,
+    "/var/log/apache2/access.log",
+    "/var/log/httpd/access_log",
+]
+
+CADDY_ACCESS_GLOBS = [
+    "/var/log/caddy/*access*.log",
+    "/var/log/caddy/access.log",
+    "/var/log/caddy/access-*.log",
+]
+
+CADDY_ERROR_FILES = [
+    "/var/log/caddy/error.log",
 ]
 
 CADDY_LOG_FILES = [
     "/var/log/caddy/access.log",
-    "/var/log/caddy/error.log",
+    *CADDY_ERROR_FILES,
 ]
+
+_ERROR_NAME_RE = re.compile(r"(?:^|[.-])error(?:[.-]|\.log$|_log$|$)", re.IGNORECASE)
 
 
 @dataclass
@@ -48,14 +86,31 @@ class AppLogLine:
     service_name: str
 
 
+def discover_access_log_files() -> list[Path]:
+    """Return readable web-server access log files, newest first."""
+    return _discover_log_files(
+        [
+            *NGINX_ACCESS_GLOBS,
+            *APACHE_ACCESS_GLOBS,
+            *CADDY_ACCESS_GLOBS,
+        ],
+        access_only=True,
+        limit=MAX_ACCESS_LOG_FILES,
+    )
+
+
 def collect_application_logs() -> list[dict[str, Any]]:
     state = _load_offsets()
     entries: list[AppLogLine] = []
 
+    # Access logs first so website traffic is not crowded out by journal/error noise.
     collectors = (
-        _collect_nginx_logs,
-        _collect_apache_logs,
-        _collect_caddy_logs,
+        _collect_nginx_access_logs,
+        _collect_apache_access_logs,
+        _collect_caddy_access_logs,
+        _collect_nginx_error_logs,
+        _collect_apache_error_logs,
+        _collect_caddy_error_logs,
         _collect_laravel_logs,
         _collect_pm2_logs,
     )
@@ -96,6 +151,53 @@ def _load_offsets() -> dict[str, dict[str, int]]:
 def _save_offsets(state: dict[str, dict[str, int]]) -> None:
     LOG_OFFSETS_FILE.parent.mkdir(parents=True, exist_ok=True)
     LOG_OFFSETS_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
+def _is_error_log_name(name: str) -> bool:
+    lowered = name.lower()
+    if "access" in lowered:
+        return False
+    return bool(_ERROR_NAME_RE.search(lowered)) or lowered in {"error.log", "error_log"}
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _discover_log_files(
+    patterns: list[str],
+    *,
+    access_only: bool = False,
+    limit: int | None = None,
+) -> list[Path]:
+    seen: set[str] = set()
+    paths: list[Path] = []
+
+    for pattern in patterns:
+        for raw in glob.glob(pattern):
+            path = Path(raw)
+            try:
+                if not path.is_file():
+                    continue
+                key = str(path.resolve())
+            except OSError:
+                continue
+
+            if key in seen:
+                continue
+            if access_only and _is_error_log_name(path.name):
+                continue
+
+            seen.add(key)
+            paths.append(path)
+
+    paths.sort(key=_mtime, reverse=True)
+    if limit is not None and limit > 0:
+        return paths[:limit]
+    return paths
 
 
 def _tail_file(path: Path, state: dict[str, dict[str, int]], limit: int) -> list[str]:
@@ -208,9 +310,43 @@ def _detect_level(line: str) -> str | None:
     return None
 
 
-def _collect_file_logs(
+def _collect_paths(
     source: str,
-    paths: list[str],
+    paths: list[Path],
+    state: dict[str, dict[str, int]],
+    limit: int,
+) -> list[AppLogLine]:
+    entries: list[AppLogLine] = []
+    if limit <= 0 or not paths:
+        return entries
+
+    remaining = limit
+    # Fair share across many vhost logs so one busy site cannot starve the rest.
+    per_file = max(1, limit // max(1, min(len(paths), 10)))
+
+    for path in paths:
+        if remaining <= 0:
+            break
+        take = min(remaining, per_file)
+        for line in _tail_file(path, state, take):
+            entries.append(
+                AppLogLine(
+                    source=source,
+                    level=_detect_level(line),
+                    message=line,
+                    service_name=f"{source}:{path.name}",
+                )
+            )
+            remaining -= 1
+            if remaining <= 0:
+                break
+
+    return entries
+
+
+def _collect_error_and_journal(
+    source: str,
+    error_paths: list[str],
     state: dict[str, dict[str, int]],
     limit: int,
     journal_unit: str | None = None,
@@ -218,7 +354,7 @@ def _collect_file_logs(
     entries: list[AppLogLine] = []
     remaining = limit
 
-    for raw_path in paths:
+    for raw_path in error_paths:
         if remaining <= 0:
             break
         path = Path(raw_path)
@@ -233,8 +369,9 @@ def _collect_file_logs(
             )
             remaining -= 1
 
-    if remaining > 0 and journal_unit:
-        for line in _journal_lines(journal_unit, state, remaining):
+    journal_budget = min(remaining, MAX_JOURNAL_LINES)
+    if journal_budget > 0 and journal_unit:
+        for line in _journal_lines(journal_unit, state, journal_budget):
             entries.append(
                 AppLogLine(
                     source=source,
@@ -243,26 +380,48 @@ def _collect_file_logs(
                     service_name=f"{source}:journal",
                 )
             )
-            remaining -= 1
 
     return entries
 
 
-def _collect_nginx_logs(state: dict[str, dict[str, int]], limit: int) -> list[AppLogLine]:
-    return _collect_file_logs("nginx", NGINX_LOG_FILES, state, limit, journal_unit="nginx")
+def _collect_nginx_access_logs(state: dict[str, dict[str, int]], limit: int) -> list[AppLogLine]:
+    paths = _discover_log_files(NGINX_ACCESS_GLOBS, access_only=True, limit=MAX_ACCESS_LOG_FILES)
+    return _collect_paths("nginx", paths, state, limit)
 
 
-def _collect_apache_logs(state: dict[str, dict[str, int]], limit: int) -> list[AppLogLine]:
-    entries = _collect_file_logs("apache", APACHE_LOG_FILES, state, limit, journal_unit="apache2")
+def _collect_apache_access_logs(state: dict[str, dict[str, int]], limit: int) -> list[AppLogLine]:
+    paths = _discover_log_files(APACHE_ACCESS_GLOBS, access_only=True, limit=MAX_ACCESS_LOG_FILES)
+    return _collect_paths("apache", paths, state, limit)
+
+
+def _collect_caddy_access_logs(state: dict[str, dict[str, int]], limit: int) -> list[AppLogLine]:
+    paths = _discover_log_files(CADDY_ACCESS_GLOBS, access_only=True, limit=MAX_ACCESS_LOG_FILES)
+    return _collect_paths("caddy", paths, state, limit)
+
+
+def _collect_nginx_error_logs(state: dict[str, dict[str, int]], limit: int) -> list[AppLogLine]:
+    return _collect_error_and_journal(
+        "nginx", NGINX_ERROR_FILES, state, limit, journal_unit="nginx"
+    )
+
+
+def _collect_apache_error_logs(state: dict[str, dict[str, int]], limit: int) -> list[AppLogLine]:
+    entries = _collect_error_and_journal(
+        "apache", APACHE_ERROR_FILES, state, limit, journal_unit="apache2"
+    )
     if len(entries) < limit:
         entries.extend(
-            _collect_file_logs("apache", [], state, limit - len(entries), journal_unit="httpd")
+            _collect_error_and_journal(
+                "apache", [], state, limit - len(entries), journal_unit="httpd"
+            )
         )
     return entries
 
 
-def _collect_caddy_logs(state: dict[str, dict[str, int]], limit: int) -> list[AppLogLine]:
-    return _collect_file_logs("caddy", CADDY_LOG_FILES, state, limit, journal_unit="caddy")
+def _collect_caddy_error_logs(state: dict[str, dict[str, int]], limit: int) -> list[AppLogLine]:
+    return _collect_error_and_journal(
+        "caddy", CADDY_ERROR_FILES, state, limit, journal_unit="caddy"
+    )
 
 
 def _collect_laravel_logs(state: dict[str, dict[str, int]], limit: int) -> list[AppLogLine]:

@@ -8,11 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import CONFIG_DIR
-from .service_logs import (
-    APACHE_LOG_FILES,
-    CADDY_LOG_FILES,
-    NGINX_LOG_FILES,
-)
+from .service_logs import discover_access_log_files
 
 PEER_STATE_FILE = CONFIG_DIR / "peer-traffic-state.json"
 HTTP_OFFSET_FILE = CONFIG_DIR / "http-traffic-offsets.json"
@@ -35,16 +31,6 @@ COMMON_SERVER_PORTS = {
     9000,
     27017,
 }
-
-ACCESS_LOG_FILES = [
-    "/var/log/nginx/access.log",
-    "/var/log/apache2/access.log",
-    "/var/log/httpd/access_log",
-    "/var/log/caddy/access.log",
-    *NGINX_LOG_FILES,
-    *APACHE_LOG_FILES,
-    *CADDY_LOG_FILES,
-]
 
 _PROCESS_RE = re.compile(r'users:\(\("([^"]+)"')
 _TLS_VERSION_RE = re.compile(r"\btls:([\d.]+)")
@@ -617,21 +603,16 @@ def _parse_access_line(line: str) -> dict[str, str] | None:
 def _collect_http_clients() -> list[dict[str, Any]]:
     state = _load_http_offsets()
     clients: dict[str, dict[str, Any]] = {}
-    seen_files: set[str] = set()
+    paths = discover_access_log_files()
+    remaining = MAX_ACCESS_LINES
+    per_file = max(1, MAX_ACCESS_LINES // max(1, min(len(paths), 15))) if paths else 0
 
-    for raw_path in ACCESS_LOG_FILES:
-        if raw_path.endswith("error.log") or raw_path.endswith("error_log"):
-            continue
-        path_key = raw_path
-        if path_key in seen_files:
-            continue
-        seen_files.add(path_key)
-
-        path = Path(raw_path)
-        if not path.is_file():
-            continue
-
-        for line in _tail_access_lines(path, state, MAX_ACCESS_LINES):
+    for path in paths:
+        if remaining <= 0:
+            break
+        take = min(remaining, per_file)
+        for line in _tail_access_lines(path, state, take):
+            remaining -= 1
             parsed = _parse_access_line(line)
             if not parsed:
                 continue
