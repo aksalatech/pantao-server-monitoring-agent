@@ -104,10 +104,12 @@ def collect_application_logs() -> list[dict[str, Any]]:
     entries: list[AppLogLine] = []
 
     # Access logs first so website traffic is not crowded out by journal/error noise.
-    collectors = (
+    access_collectors = (
         _collect_nginx_access_logs,
         _collect_apache_access_logs,
         _collect_caddy_access_logs,
+    )
+    other_collectors = (
         _collect_nginx_error_logs,
         _collect_apache_error_logs,
         _collect_caddy_error_logs,
@@ -115,7 +117,23 @@ def collect_application_logs() -> list[dict[str, Any]]:
         _collect_pm2_logs,
     )
 
-    for collector in collectors:
+    for collector in access_collectors:
+        if len(entries) >= MAX_LINES_PER_HEARTBEAT:
+            break
+        try:
+            remaining = MAX_LINES_PER_HEARTBEAT - len(entries)
+            entries.extend(collector(state, remaining))
+        except Exception:
+            continue
+
+    access_count = len(entries)
+    # When access logs are flowing, skip journal/error noise that previously filled the quota.
+    follow_up = other_collectors if access_count == 0 else (
+        _collect_laravel_logs,
+        _collect_pm2_logs,
+    )
+
+    for collector in follow_up:
         if len(entries) >= MAX_LINES_PER_HEARTBEAT:
             break
         try:
@@ -194,7 +212,19 @@ def _discover_log_files(
             seen.add(key)
             paths.append(path)
 
-    paths.sort(key=_mtime, reverse=True)
+    # Newest first; prefer FQDN/ssl vhost files over generic access.log when mtimes tie.
+    def _rank(path: Path) -> tuple[float, int]:
+        name = path.name.lower()
+        score = 0
+        if ".ssl." in name or name.endswith(".ssl.access.log"):
+            score += 2
+        if name.count(".") >= 3:  # e.g. ownskin.aksala.id.access.log
+            score += 2
+        elif "-" in name and "access" in name:
+            score += 1
+        return (_mtime(path), score)
+
+    paths.sort(key=_rank, reverse=True)
     if limit is not None and limit > 0:
         return paths[:limit]
     return paths

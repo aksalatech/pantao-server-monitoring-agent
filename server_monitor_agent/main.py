@@ -24,6 +24,7 @@ from .metrics import collect_system_metrics
 from .service_logs import collect_application_logs
 from .backup import BACKUP_WORK_DIR, backup_database, restore_database
 from .restart import restart_docker_container, restart_pm2_app, restart_systemd_unit
+from .ssl_renew import install_custom_ssl_certificate, renew_ssl_certificate
 from .update import (
     DEFAULT_BRANCH,
     get_current_commit,
@@ -361,6 +362,61 @@ def _process_restart_jobs(client: AgentClient, remote_payload: dict) -> None:
             logger.error("Gagal melaporkan kegagalan restart %s: %s", job_id, report_exc)
 
 
+def _process_ssl_renew_jobs(client: AgentClient, remote_payload: dict) -> None:
+    jobs = remote_payload.get("ssl_renew_jobs") or []
+    if not isinstance(jobs, list) or not jobs:
+        return
+
+    job = jobs[0]
+    if not isinstance(job, dict):
+        return
+
+    raw_id = job.get("id")
+    job_id = "" if raw_id is None else str(raw_id).strip()
+    if not job_id or job_id == "0":
+        return
+
+    hostname = str(job.get("hostname") or "").strip()
+    service_name = str(job.get("service_name") or hostname)
+    mode = str(job.get("mode") or "letsencrypt").strip().lower()
+
+    try:
+        if mode == "custom":
+            client.report_ssl_renew_job(
+                job_id, "running", f"Memasang SSL custom untuk {hostname}..."
+            )
+            logger.info("Memproses SSL custom job %s (%s)", job_id, hostname)
+            material = client.download_ssl_renew_material(job_id)
+            message = install_custom_ssl_certificate(
+                hostname=str(material.get("hostname") or hostname),
+                certificate_pem=str(material.get("certificate") or ""),
+                private_key_pem=str(material.get("private_key") or ""),
+                chain_pem=(
+                    str(material.get("chain"))
+                    if isinstance(material.get("chain"), str) and material.get("chain")
+                    else None
+                ),
+                fullchain_pem=(
+                    str(material.get("fullchain"))
+                    if isinstance(material.get("fullchain"), str) and material.get("fullchain")
+                    else None
+                ),
+            )
+        else:
+            client.report_ssl_renew_job(job_id, "running", f"Memperpanjang SSL {hostname}...")
+            logger.info("Memproses SSL renew job %s (%s)", job_id, hostname)
+            message = renew_ssl_certificate(hostname)
+
+        client.report_ssl_renew_job(job_id, "completed", message)
+        logger.info("SSL renew job %s selesai: %s", job_id, service_name)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("SSL renew job %s gagal: %s", job_id, exc)
+        try:
+            client.report_ssl_renew_job(job_id, "failed", str(exc))
+        except Exception as report_exc:  # noqa: BLE001
+            logger.error("Gagal melaporkan kegagalan SSL renew %s: %s", job_id, report_exc)
+
+
 def _process_backup_jobs(client: AgentClient, remote_payload: dict) -> None:
     jobs = remote_payload.get("backup_jobs") or []
     if not isinstance(jobs, list) or not jobs:
@@ -442,6 +498,7 @@ def cmd_run(config_path: Path | None = None, once: bool = False) -> int:
             if not update_handled:
                 _maybe_auto_update(client, remote_payload)
             _process_restart_jobs(client, remote_payload)
+            _process_ssl_renew_jobs(client, remote_payload)
 
             remote_services = parse_remote_services(remote_payload)
             interval = int(remote_payload.get("interval_seconds") or local.interval_seconds)

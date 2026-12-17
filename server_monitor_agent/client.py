@@ -125,6 +125,33 @@ class AgentClient:
         response.raise_for_status()
         return response.json()
 
+    def report_ssl_renew_job(
+        self,
+        job_id: str,
+        status: str,
+        message: str = "",
+    ) -> dict[str, Any]:
+        response = self.session.post(
+            f"{self.server_url}/api/agent/v1/ssl-renew-job",
+            json={
+                "job_id": str(job_id),
+                "status": status,
+                "message": message,
+            },
+            timeout=max(self.timeout, 60),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def download_ssl_renew_material(self, job_id: str) -> dict[str, Any]:
+        response = self.session.get(
+            f"{self.server_url}/api/agent/v1/ssl-renew-job",
+            params={"job_id": str(job_id)},
+            timeout=max(self.timeout, 60),
+        )
+        response.raise_for_status()
+        return response.json()
+
     def send_detect_report(self, services: list[dict[str, Any]], error: str = "") -> dict[str, Any]:
         payload: dict[str, Any] = {"services": services}
         if error:
